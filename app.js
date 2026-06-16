@@ -740,7 +740,8 @@ recStartBtn.addEventListener('click', async ()=>{
     try {
       const fileStream = vid.captureStream();
       audioTrack = fileStream.getAudioTracks()[0] || null;
-    } catch(e) { // some browsers don't support captureStream on <video>, but we tried! }
+    } catch(e) { // some browsers don't support captureStream on <video>, but we tried! 
+    }
   } else if (camStream) {
     audioTrack = camStream.getAudioTracks()[0] || null;
   }
