@@ -23,7 +23,7 @@ Corporate firewalls, bandwidth sniffers, and automated tracking bots are trained
 * **P2P Calling:** Call a friend using peer-to-peer connection.
 * **Zero Dependencies:** Developed with zero external dependencies, so you don't have to install anything to run it.
 
-> ⚠️ **Heads Up:** Keep in mind that it’s hacky, built for visual punch, and will probably make your laptop fans spin up, so it shouldn't be used in serious production assignments. If you are finding a perfectly optimized assignment-ready code, search elsewhere (or still better, drop out and do something you really love => ).
+> ⚠️ **Heads Up:** Keep in mind that it’s built for visual punch, so it shouldn't be used in serious production assignments. If you are finding a perfectly optimized assignment-ready code, search elsewhere (or still better, drop out and do something you really love => ).
 
 ---
 
