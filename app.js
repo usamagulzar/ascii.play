@@ -1273,6 +1273,19 @@ function stopVideo() {
 recBtn.addEventListener('click', () => (rec ? stopVideo() : startVideo()));
 
 // ---------------------------------------------------------------------------
+// no selecting, long-press menus or dragging, except inside text fields
+// ---------------------------------------------------------------------------
+
+const isField = t => t && t.closest && t.closest('input[type=text], textarea');
+document.addEventListener('selectstart', e => { if (!isField(e.target)) e.preventDefault(); });
+document.addEventListener('dragstart', e => e.preventDefault());
+document.addEventListener('contextmenu', e => { if (!isField(e.target)) e.preventDefault(); });
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && !isField(e.target)) e.preventDefault();
+});
+document.addEventListener('mousedown', e => { if (e.detail > 1 && !isField(e.target)) e.preventDefault(); }); // double/triple click
+
+// ---------------------------------------------------------------------------
 // init
 // ---------------------------------------------------------------------------
 
