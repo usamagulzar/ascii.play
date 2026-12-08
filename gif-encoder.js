@@ -1,196 +1,205 @@
 /**
  * gif-encoder.js
- * A self-contained inline GIF encoder built from pure stubbornness.
- * No CDNs, no web workers, runs fine on file:// links because webpack is too much work.
- * 
- * Credits & Attributions:
- * - GIF LZW compression algorithm originally adapted from jsgif by antimatter15 (MIT License).
- * - Color quantization (median cut) inspired by gif.js by jnordberg (MIT License) to ensure 256 colors actually look good.
- * 
- * Rewritten and simplified to be completely self-contained with no dependencies.
+ * Small, dependency-free animated GIF encoder.
+ *
+ * Credits:
+ *  - LZW variable-width coding follows the classic jsgif (antimatter15, MIT) approach.
+ *  - Median-cut palette idea inspired by gif.js (jnordberg, MIT).
+ *
+ * Design notes
+ *  - Frames are stored as palette indices (1 byte per pixel), not RGBA,
+ *    so memory use is a quarter of a raw capture.
+ *  - Colours are quantised through a 15-bit histogram, so palette building
+ *    cost depends on the number of distinct colours, not the frame size.
  */
-
 class GifEncoder {
-  constructor(w, h, opts = {}) {
-    this.w       = w;
-    this.h       = h;
-    this.delay   = opts.delay || 4;  // centiseconds per frame (GIF spec = 1/100s)
-    this.repeat  = opts.repeat ?? 0; // 0 = loop forever
-    this.quality = opts.quality || 10;
-    this.frames  = [];
+  constructor(width, height, opts = {}) {
+    this.w = width;
+    this.h = height;
+    this.delay = Math.max(2, opts.delay || 4); // centiseconds per frame
+    this.repeat = opts.repeat ?? 0;            // 0 = loop forever
+    this.frames = [];                          // { indices, palette }
   }
 
+  get frameCount() { return this.frames.length; }
+
+  /** Capture a frame from a canvas 2D context of exactly width x height. */
   addFrame(ctx) {
-    const imgData = ctx.getImageData(0, 0, this.w, this.h);
-    this.frames.push(new Uint8ClampedArray(imgData.data));
+    const { data } = ctx.getImageData(0, 0, this.w, this.h);
+    this.frames.push(this._quantize(data));
   }
 
-  encode() {
-    const chunks = [];
-    const write  = arr => chunks.push(arr);
+  // ---- colour quantisation -------------------------------------------------
 
-    write(this._str('GIF89a'));
-    write(this._word(this.w));
-    write(this._word(this.h));
-    write([0x00, 0x00, 0x00]);
-
-    if (this.repeat !== null) {
-      write(this._str('\x21\xFF\x0B'));
-      write(this._str('NETSCAPE2.0'));
-      write([0x03, 0x01]);
-      write(this._word(this.repeat));
-      write([0x00]);
+  _quantize(rgba) {
+    const n = this.w * this.h;
+    const hist = new Map(); // 15-bit colour -> count
+    const keys = new Uint16Array(n);
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const k = ((rgba[p] >> 3) << 10) | ((rgba[p + 1] >> 3) << 5) | (rgba[p + 2] >> 3);
+      keys[i] = k;
+      hist.set(k, (hist.get(k) || 0) + 1);
     }
 
-    for (const pixels of this.frames) {
-      const { palette, indexed } = this._quantize(pixels, 256);
-      const palSize = Math.max(2, palette.length);
-      const palBits = Math.ceil(Math.log2(palSize)) || 1;
-      const palLen  = 1 << palBits;
+    const entries = [];
+    for (const [k, c] of hist) entries.push({ k, c, r: (k >> 10) & 31, g: (k >> 5) & 31, b: k & 31 });
 
-      const fullPal = new Uint8Array(palLen * 3);
-      for (let i = 0; i < palette.length; i++) {
-        fullPal[i*3] = palette[i][0]; fullPal[i*3+1] = palette[i][1]; fullPal[i*3+2] = palette[i][2];
-      }
+    const palette = this._medianCut(entries, 256); // array of [r,g,b] (0-255)
 
-      write([0x21, 0xF9, 0x04, 0x00]);
-      write(this._word(this.delay));
-      write([0x00, 0x00]);
-      write([0x2C]);
-      write(this._word(0)); write(this._word(0));
-      write(this._word(this.w)); write(this._word(this.h));
-      write([0x80 | (palBits - 1)]);
-      write(fullPal);
-
-      const lzwMin    = Math.max(2, palBits);
-      const compressed = this._lzw(indexed, lzwMin, palLen);
-      write([lzwMin]);
-
-      let off = 0;
-      while (off < compressed.length) {
-        const chunk = compressed.slice(off, off + 255);
-        write([chunk.length]);
-        write(chunk);
-        off += 255;
-      }
-      write([0x00]);
-    }
-
-    write(this._str('\x3B'));
-
-    const total = chunks.reduce((s, c) => s + c.length, 0);
-    const out   = new Uint8Array(total);
-    let pos = 0;
-    for (const c of chunks) { for (let i = 0; i < c.length; i++) out[pos++] = c[i]; }
-    return new Blob([out], { type: 'image/gif' });
-  }
-
-  _str(s) { return s.split('').map(c => c.charCodeAt(0)); }
-  _word(n) { return [n & 0xFF, (n >> 8) & 0xFF]; }
-
-  _quantize(pixels, maxColors) {
-    const n = pixels.length / 4;
-    const colorMap = new Map();
-    for (let i = 0; i < n; i++) {
-      const key = (pixels[i*4] << 16) | (pixels[i*4+1] << 8) | pixels[i*4+2];
-      colorMap.set(key, (colorMap.get(key) || 0) + 1);
-    }
-    let palette;
-    if (colorMap.size <= maxColors) {
-      palette = [...colorMap.keys()].map(k => [(k>>16)&255,(k>>8)&255,k&255]);
+    // map every histogram colour to its nearest palette entry
+    const lut = new Map();
+    if (entries.length <= 256) {
+      palette.forEach((_, i) => lut.set(entries[i].k, i));
     } else {
-      const samples = [];
-      const step = Math.max(1, Math.floor(n / (maxColors * this.quality)));
-      for (let i = 0; i < n; i += step) samples.push([pixels[i*4], pixels[i*4+1], pixels[i*4+2]]);
-      palette = this._medianCut(samples, maxColors);
+      for (const e of entries) lut.set(e.k, this._nearest(e.r, e.g, e.b, palette));
     }
-    const cache = new Map();
-    const indexed = new Uint8Array(n);
-    for (let i = 0; i < n; i++) {
-      const key = (pixels[i*4] << 16) | (pixels[i*4+1] << 8) | pixels[i*4+2];
-      let idx = cache.get(key);
-      if (idx === undefined) { idx = this._nearest(pixels[i*4], pixels[i*4+1], pixels[i*4+2], palette); cache.set(key, idx); }
-      indexed[i] = idx;
+
+    const indices = new Uint8Array(n);
+    for (let i = 0; i < n; i++) indices[i] = lut.get(keys[i]);
+    return { indices, palette };
+  }
+
+  _medianCut(entries, maxColors) {
+    if (entries.length <= maxColors) {
+      return entries.map(e => [expand(e.r), expand(e.g), expand(e.b)]);
     }
-    return { palette, indexed };
-  }
-
-  _medianCut(samples, maxColors) {
-    let buckets = [samples];
-    while (buckets.length < maxColors) {
-      let maxRange = -1, maxIdx = 0;
-      for (let i = 0; i < buckets.length; i++) { const r = this._range(buckets[i]); if (r > maxRange) { maxRange = r; maxIdx = i; } }
-      if (maxRange === 0) break;
-      const split = this._split(buckets[maxIdx]);
-      buckets.splice(maxIdx, 1, split[0], split[1]);
+    let boxes = [entries];
+    while (boxes.length < maxColors) {
+      // pick the box with the largest weighted range that can still be split
+      let bi = -1, best = 0, axis = 0;
+      for (let i = 0; i < boxes.length; i++) {
+        const b = boxes[i];
+        if (b.length < 2) continue;
+        let r0 = 31, r1 = 0, g0 = 31, g1 = 0, b0 = 31, b1 = 0;
+        for (const e of b) {
+          if (e.r < r0) r0 = e.r; if (e.r > r1) r1 = e.r;
+          if (e.g < g0) g0 = e.g; if (e.g > g1) g1 = e.g;
+          if (e.b < b0) b0 = e.b; if (e.b > b1) b1 = e.b;
+        }
+        const rr = r1 - r0, gr = g1 - g0, br = b1 - b0;
+        const range = Math.max(rr, gr, br);
+        if (range > best) { best = range; bi = i; axis = rr >= gr && rr >= br ? 0 : gr >= br ? 1 : 2; }
+      }
+      if (bi < 0) break;
+      const box = boxes[bi];
+      const key = axis === 0 ? 'r' : axis === 1 ? 'g' : 'b';
+      box.sort((a, b) => a[key] - b[key]);
+      let total = 0;
+      for (const e of box) total += e.c;
+      let acc = 0, cut = 1;
+      for (let i = 0; i < box.length - 1; i++) { acc += box[i].c; cut = i + 1; if (acc >= total / 2) break; }
+      boxes.splice(bi, 1, box.slice(0, cut), box.slice(cut));
     }
-    return buckets.map(b => this._avg(b));
+    return boxes.map(b => {
+      let r = 0, g = 0, bl = 0, c = 0;
+      for (const e of b) { r += e.r * e.c; g += e.g * e.c; bl += e.b * e.c; c += e.c; }
+      return [expand(r / c), expand(g / c), expand(bl / c)];
+    });
   }
 
-  _range(b) {
-    let minR=255,maxR=0,minG=255,maxG=0,minB=255,maxB=0;
-    for (const [r,g,bl] of b) { if(r<minR)minR=r;if(r>maxR)maxR=r;if(g<minG)minG=g;if(g>maxG)maxG=g;if(bl<minB)minB=bl;if(bl>maxB)maxB=bl; }
-    return Math.max(maxR-minR,maxG-minG,maxB-minB);
-  }
-
-  _split(bucket) {
-    let minR=255,maxR=0,minG=255,maxG=0,minB=255,maxB=0;
-    for (const [r,g,b] of bucket) { if(r<minR)minR=r;if(r>maxR)maxR=r;if(g<minG)minG=g;if(g>maxG)maxG=g;if(b<minB)minB=b;if(b>maxB)maxB=b; }
-    const axis = (maxR-minR)>=(maxG-minG)&&(maxR-minR)>=(maxB-minB)?0:(maxG-minG)>=(maxB-minB)?1:2;
-    bucket.sort((a,b)=>a[axis]-b[axis]);
-    const mid = bucket.length>>1;
-    return [bucket.slice(0,mid),bucket.slice(mid)];
-  }
-
-  _avg(b) {
-    let r=0,g=0,bl=0;
-    for(const c of b){r+=c[0];g+=c[1];bl+=c[2];}
-    return [Math.round(r/b.length),Math.round(g/b.length),Math.round(bl/b.length)];
-  }
-
-  _nearest(r,g,b,palette) {
-    let best=0,bestD=Infinity;
-    for(let i=0;i<palette.length;i++){const dr=r-palette[i][0],dg=g-palette[i][1],db=b-palette[i][2];const d=dr*dr+dg*dg+db*db;if(d<bestD){bestD=d;best=i;}}
+  _nearest(r, g, b, palette) {
+    r = expand(r); g = expand(g); b = expand(b);
+    let best = 0, bestD = Infinity;
+    for (let i = 0; i < palette.length; i++) {
+      const p = palette[i];
+      const dr = r - p[0], dg = g - p[1], db = b - p[2];
+      const d = dr * dr + dg * dg + db * db;
+      if (d < bestD) { bestD = d; best = i; }
+    }
     return best;
   }
 
-  _lzw(indexed, minCodeSize, numColors) {
-    const clearCode = 1 << minCodeSize;
-    const eofCode   = clearCode + 1;
-    let codeSize    = minCodeSize + 1;
-    let nextCode    = eofCode + 1;
-    const bits      = [];
-    const table     = new Map();
+  // ---- LZW -----------------------------------------------------------------
 
-    const writeBits = (code, size) => { for(let i=0;i<size;i++) bits.push((code>>i)&1); };
+  _lzw(indices, minCodeSize) {
+    const clear = 1 << minCodeSize;
+    const eof = clear + 1;
+    const out = [];
+    let cur = 0, curBits = 0;
 
-    const initTable = () => {
-      table.clear();
-      for(let i=0;i<clearCode;i++) table.set(String(i),i);
-      nextCode = eofCode+1; codeSize = minCodeSize+1;
+    const emit = (code, size) => {
+      cur |= code << curBits;
+      curBits += size;
+      while (curBits >= 8) { out.push(cur & 255); cur >>>= 8; curBits -= 8; }
     };
 
-    initTable();
-    writeBits(clearCode, codeSize);
-    let prefix = String(indexed[0]);
+    // dictionary: (prefixCode << 8 | byte) -> code
+    let dict = new Map();
+    let codeSize = minCodeSize + 1;
+    let next = eof + 1;
 
-    for(let i=1;i<indexed.length;i++){
-      const curr = String(indexed[i]);
-      const key  = prefix+','+curr;
-      if(table.has(key)){prefix=key;}
-      else{
-        writeBits(table.get(prefix),codeSize);
-        if(nextCode<4096){table.set(key,nextCode++);if(nextCode>(1<<codeSize)&&codeSize<12)codeSize++;}
-        else{writeBits(clearCode,codeSize);initTable();}
-        prefix=curr;
+    emit(clear, codeSize);
+    let prefix = indices[0];
+
+    for (let i = 1; i < indices.length; i++) {
+      const c = indices[i];
+      const key = (prefix << 8) | c;
+      const found = dict.get(key);
+      if (found !== undefined) { prefix = found; continue; }
+
+      emit(prefix, codeSize);
+      if (next < 4096) {
+        dict.set(key, next++);
+        // the code width grows once the table needs one more bit
+        if (next - 1 === (1 << codeSize) && codeSize < 12) codeSize++;
+      } else {
+        emit(clear, codeSize);
+        dict = new Map();
+        codeSize = minCodeSize + 1;
+        next = eof + 1;
       }
+      prefix = c;
     }
 
-    writeBits(table.get(prefix),codeSize);
-    writeBits(eofCode,codeSize);
+    emit(prefix, codeSize);
+    emit(eof, codeSize);
+    if (curBits > 0) out.push(cur & 255);
+    return out;
+  }
 
-    const bytes=[];
-    for(let i=0;i<bits.length;i+=8){let byte=0;for(let b=0;b<8&&i+b<bits.length;b++)byte|=bits[i+b]<<b;bytes.push(byte);}
-    return bytes;
+  // ---- file assembly -------------------------------------------------------
+
+  /** Builds the file. Yields to the UI between frames; onProgress(done, total). */
+  async encode(onProgress) {
+    if (!this.frames.length) throw new Error('No frames captured');
+    const parts = [];
+    const bytes = a => parts.push(Uint8Array.from(a));
+    const word = n => [n & 255, (n >> 8) & 255];
+    const str = s => Array.from(s, c => c.charCodeAt(0));
+
+    bytes(str('GIF89a'));
+    bytes([...word(this.w), ...word(this.h), 0x00, 0x00, 0x00]);
+    if (this.repeat !== null) {
+      bytes([0x21, 0xFF, 0x0B, ...str('NETSCAPE2.0'), 0x03, 0x01, ...word(this.repeat), 0x00]);
+    }
+
+    let done = 0;
+    for (const { indices, palette } of this.frames) {
+      const bits = Math.max(1, Math.ceil(Math.log2(Math.max(2, palette.length))));
+      const size = 1 << bits;
+      const table = new Uint8Array(size * 3);
+      palette.forEach((c, i) => { table[i * 3] = c[0]; table[i * 3 + 1] = c[1]; table[i * 3 + 2] = c[2]; });
+
+      bytes([0x21, 0xF9, 0x04, 0x00, ...word(this.delay), 0x00, 0x00]);
+      bytes([0x2C, 0, 0, 0, 0, ...word(this.w), ...word(this.h), 0x80 | (bits - 1)]);
+      parts.push(table);
+
+      const minCode = Math.max(2, bits);
+      const data = this._lzw(indices, minCode);
+      bytes([minCode]);
+      for (let off = 0; off < data.length; off += 255) {
+        const chunk = data.slice(off, off + 255);
+        bytes([chunk.length]);
+        bytes(chunk);
+      }
+      bytes([0x00]);
+      done++;
+      if (onProgress) onProgress(done, this.frames.length);
+      await new Promise(r => setTimeout(r, 0));
+    }
+    bytes([0x3B]);
+    return new Blob(parts, { type: 'image/gif' });
   }
 }
+
+function expand(v) { return Math.round((v * 255) / 31); }
