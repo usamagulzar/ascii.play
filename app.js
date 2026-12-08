@@ -950,7 +950,7 @@ function friendlyPeerError(err) {
     case 'network':
     case 'server-error':
     case 'socket-error':
-    case 'socket-closed':    return 'Could not reach the call service. Check your connection and try again.';
+    case 'socket-closed':    return `Could not reach the call service (${err.type}). A VPN, ad blocker or network filter may be blocking its WebSocket connection. Try without them, or on mobile data.`;
     case 'webrtc':           return 'A direct connection could not be established. Some networks block peer-to-peer calls.';
     default: return err.message || String(err.type);
   }
